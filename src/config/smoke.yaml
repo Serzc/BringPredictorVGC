@@ -17,3 +17,9 @@ rl:
   val_pairs: 2
   val_n_per_pair: 8
   seeds: [0]
+etapa3:
+  oraculo:
+    n_per_bring: 2       # la mezcla de smoke es superficial: se repiten todas las claves
+    seed: 0
+    max_pairs: 1
+    umbral_regret: 0.10

@@ -5,6 +5,8 @@ Comandos (desde la raiz del repo):
   python src/main.py test [--force]   corrida FINAL en test (una sola vez; --force para repetir, queda registrado)
 Pasos sueltos (los mismos que corre 'all'):
   data | bc | vhat | val [--seed N] | rl [--seed N] [--resume] [--beta-H x] | tablas
+Etapa 3:
+  oraculo [--pares val|test]          90 brings fijos por par contra Usage (src/config/etapa3.yaml); se reanuda
 Trabajo ya hecho (13-11-2026): cada paso/semilla con una corrida completa y la misma config se SALTA
   (meta.json con complete: true o train_wall_s; ver config.corrida_completa). --force lo repite.
   --resume (rl, all): sigue la corrida RL sin terminar mas reciente de cada semilla desde ckpt_resume.npz.
@@ -306,9 +308,28 @@ def paso_test(force: bool) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Etapa 3: oraculo de 90 brings (Research/ETAPA3_PLAN.md §4.2)
+# ---------------------------------------------------------------------------
+def paso_oraculo(pares: str, smoke: bool, fecha_limite: float | None) -> None:
+    from dataPrep.particion import load_pairs
+    from training.eval.evaluar_arena import construir_metodo
+    from training.eval.oraculo import oraculo
+    ocfg, acfg = load_config("etapa3", smoke)["oraculo"], load_config("arena", smoke)
+    if pares == "test":
+        # Etapa 3 reusa test para medir degradacion, sin ajustar nada con el (plan §4.1)
+        print("[oraculo] usando pares de test: solo medicion, nada se ajusta con estos resultados")
+    pairs = load_pairs(pares, allow_test=pares == "test")[:ocfg.get("max_pairs")]
+
+    async def correr(arena, cod):
+        await oraculo(arena, construir_metodo("usage", cod), pairs, pares, ocfg["n_per_bring"],
+                      ocfg["seed"], acfg, smoke)
+    con_showdown(correr, smoke, fecha_limite)
+
+
+# ---------------------------------------------------------------------------
 def main() -> None:
     ap = argparse.ArgumentParser(description="BringPredictorVGC, Etapa 2")
-    ap.add_argument("comando", choices=["setup", "all", "test", "data", "bc", "vhat", "val", "rl", "tablas"])
+    ap.add_argument("comando", choices=["setup", "all", "test", "data", "bc", "vhat", "val", "rl", "tablas", "oraculo"])
     ap.add_argument("--smoke", action="store_true", help="presupuestos minimos (no es un resultado)")
     ap.add_argument("--force", action="store_true",
                     help="'test': repetir la corrida final; otros pasos: repetir trabajo ya completo")
@@ -316,6 +337,7 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None, help="solo para 'rl' y 'val': correr una sola semilla")
     ap.add_argument("--resume", action="store_true",
                     help="solo para 'rl'/'all': seguir la corrida RL sin terminar (misma config) desde ckpt_resume.npz")
+    ap.add_argument("--pares", choices=["val", "test"], default="val", help="solo para 'oraculo'")
     a = ap.parse_args()
     # --- combinaciones no permitidas: mejor un error claro que ignorar la opcion ---
     if a.seed is not None and a.comando not in ("rl", "val"):
@@ -347,6 +369,8 @@ def main() -> None:
         con_showdown(lambda ar, cod: online_rl(ar, cod, a.smoke, a.beta_H, a.force, a.seed, a.resume),
                      a.smoke, fecha_limite)
         guardar_tabla("val", a.smoke)
+    elif a.comando == "oraculo":
+        paso_oraculo(a.pares, a.smoke, fecha_limite)
     elif a.comando == "tablas":
         guardar_tabla("val", a.smoke)
     elif a.comando == "all":

@@ -1,0 +1,6 @@
+# Etapa 3 (Research/ETAPA3_PLAN.md). Propuesta: confirmar en el preregistro (docs/EXPERIMENTOS_ETAPA3.md).
+oraculo:
+  n_per_bring: 200       # batallas por bring y orientacion (EE ~0,035). 90 x 2 x 200 = 36 000 por par
+  seed: 0                # muestreo del rival Usage
+  max_pairs: null        # null = todos los pares de la particion
+  umbral_regret: 0.10    # "claramente suboptima" = regret > 0,10 (~3 EE)

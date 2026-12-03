@@ -1,4 +1,4 @@
-# BringPredictorVGC: Etapa 2
+# BringPredictorVGC: Etapas 2 y 3
 
 IC-6200 Inteligencia Artificial (TEC), Track C. Sergio Zúñiga Castillo · José Ignacio Madriz Ortiz.
 
@@ -18,6 +18,7 @@ python src/main.py all       # data -> bc -> vhat -> baselines en val -> rl -> t
 python src/main.py test      # corrida FINAL en test: una sola vez (después de hacer commit de docs/EXPERIMENTS.md)
 ```
 
+- Etapa 3 (plan en `Research/ETAPA3_PLAN.md`): `python src/main.py oraculo [--pares val|test]` juega los 90 brings fijos por par contra Usage (config en `src/config/etapa3.yaml`; si se corta, se reanuda). Salida: `src/output/oraculo_<pares>_<fecha>/oraculo.csv`.
 - `python src/main.py all --smoke`: lo mismo con presupuestos mínimos (unos 70 s). **No es un resultado.**
 - Pasos sueltos: `python src/main.py data | bc | vhat | val | rl [--beta-H 0] | tablas`.
 - Tests: `python -m pytest` (incluye 20 comparaciones del parser contra replays anotados a mano).
