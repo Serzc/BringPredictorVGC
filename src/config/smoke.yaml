@@ -23,3 +23,10 @@ etapa3:
     seed: 0
     max_pairs: 1
     umbral_regret: 0.10
+  supervisor:
+    activas: [S2, S3, S4]
+    margen_min: 0.01
+    tipos_gap: 0.5
+    vhat_gap: 0.05
+    n_sustituir: 2
+    seed_agente: 0

@@ -7,6 +7,8 @@ Pasos sueltos (los mismos que corre 'all'):
   data | bc | vhat | val [--seed N] | rl [--seed N] [--resume] [--beta-H x] | tablas
 Etapa 3:
   oraculo [--pares val|test]          90 brings fijos por par contra Usage (src/config/etapa3.yaml); se reanuda
+  supervisar [--pares val|test]       supervisor sin jugar: decisiones.jsonl y, si hay oraculo, deteccion
+  servir [--puerto 8080]              panel web + API (capa de sistema); abrir http://localhost:8080
 Trabajo ya hecho (13-11-2026): cada paso/semilla con una corrida completa y la misma config se SALTA
   (meta.json con complete: true o train_wall_s; ver config.corrida_completa). --force lo repite.
   --resume (rl, all): sigue la corrida RL sin terminar mas reciente de cada semilla desde ckpt_resume.npz.
@@ -326,10 +328,89 @@ def paso_oraculo(pares: str, smoke: bool, fecha_limite: float | None) -> None:
     con_showdown(correr, smoke, fecha_limite)
 
 
+def checkpoint_agente(seed: int, smoke: bool) -> Path:
+    """El agente de test: corrida RL con la config de rl.yaml (no la del barrido), mejor checkpoint en val."""
+    from training.entrenar_rl import config_de_corrida
+    rl_cfg = load_config("rl", smoke)
+    d = corrida_hecha("rl", seed, smoke, config_de_corrida(rl_cfg, ultimo_checkpoint("bc", seed, "model.npz", smoke)))
+    if d is None:
+        raise SystemExit(f"No hay corrida RL completa con la config de rl.yaml para la semilla {seed}")
+    return d / "ckpt_best_val.npz"
+
+
+def construir_supervisor(cod, smoke: bool):
+    from baselines.planner import PlannerBring
+    from baselines.usage import UsageBring
+    from models.bc import PoliticaLineal
+    from models.vhat import VHat
+    from sistema.supervisor import Supervisor
+    u = load_config("etapa3", smoke)["supervisor"]
+    s = u["seed_agente"]
+    agente = PoliticaLineal.cargar(checkpoint_agente(s, smoke), cod, name="agent")
+    bc = PoliticaLineal.cargar(ultimo_checkpoint("bc", s, "model.npz", smoke), cod, name="bc")
+    planner = PlannerBring(VHat.cargar(ultimo_checkpoint("vhat", 0, "vhat_bilineal_s0.npz", smoke), cod),
+                           UsageBring(cod.usage))
+    return Supervisor(agente, bc, cod, u, planner)
+
+
+def paso_supervisar(pares: str, smoke: bool) -> None:
+    """Corre el supervisor sobre cada (par, orientacion) sin jugar. Si hay oraculo, mide la deteccion."""
+    import pandas as pd
+    from dataPrep.cargar import load_codificador
+    from dataPrep.parser import parse_packed_team
+    from dataPrep.particion import load_pairs
+    from sistema.registro import Registro, hash_equipo
+    from sistema.supervisor import deteccion
+    from training.eval.oraculo import regret
+    e3 = load_config("etapa3", smoke)
+    sup = construir_supervisor(load_codificador(), smoke)
+    pairs = load_pairs(pares, allow_test=pares == "test")[:e3["oraculo"].get("max_pairs")]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    reg = Registro(OUTPUT_DIR / f"{'smoke_' if smoke else ''}supervisor_{pares}_{stamp}" / "decisiones.jsonl")
+    filas = []
+    for pid, p in enumerate(pairs):
+        for orient in ("A", "B"):
+            pm, po = (p["packed_A"], p["packed_B"]) if orient == "A" else (p["packed_B"], p["packed_A"])
+            d = sup.decidir(parse_packed_team(pm), parse_packed_team(po))
+            filas.append(reg.escribir(origen="offline", pares=pares, pair_id=pid, orientation=orient,
+                                      equipo=hash_equipo(pm), rival=hash_equipo(po), **d))
+    acc = pd.Series([f["accion"] for f in filas]).value_counts().to_dict()
+    print(f"[supervisar] {len(filas)} decisiones -> {reg.ruta}  acciones: {acc}")
+    # deteccion contra el oraculo de la misma particion, si ya existe
+    prefijo = ("smoke_" if smoke else "") + f"oraculo_{pares}_"
+    hechos = [d for d in sorted(OUTPUT_DIR.glob(prefijo + "*")) if (leer_meta(d) or {}).get("complete")]
+    if not hechos:
+        print(f"[supervisar] sin oraculo completo de {pares}: no se mide deteccion")
+        return
+    orc = pd.read_csv(hechos[-1] / "oraculo.csv")
+    dec = {(f["pair_id"], f["orientation"]): f for f in filas if f["pair_id"] in set(orc["pair_id"])}
+    rg = regret(orc, {k: f["bring_agente"] for k, f in dec.items()})
+    # marcada = alguna bandera activa (alertar o sustituir): las dos son la respuesta del sistema
+    marcadas = [bool(dec[(r.pair_id, r.orientation)]["banderas"]) for r in rg.itertuples()]
+    print(f"[supervisar] regret medio del agente {rg['regret'].mean():.3f} (oraculo {hechos[-1].name})")
+    print("[supervisar] deteccion:", deteccion(marcadas, rg["regret"], e3["oraculo"]["umbral_regret"]))
+    rg.to_csv(reg.ruta.parent / "regret.csv", index=False)
+
+
+def paso_servir(puerto: int, smoke: bool) -> None:
+    """Capa de sistema: panel web + API en localhost, con su propio Showdown para jugar."""
+    from dataPrep.cargar import load_codificador
+    from demo import sets_de_train
+    from sim.showdown import puerto_abierto, servidor_showdown
+    from sistema.servicio import Sistema, servir
+    acfg = load_config("arena", smoke)
+    if puerto_abierto(acfg["port"]):
+        raise SystemExit(f"El puerto {acfg['port']} de Showdown ya esta ocupado: cierra el otro Showdown.")
+    cod = load_codificador()
+    sis = Sistema(cod, construir_supervisor(cod, smoke), sets_de_train(), smoke)
+    with servidor_showdown(acfg["port"], acfg["startup_timeout_s"]):
+        servir(sis, puerto)
+
+
 # ---------------------------------------------------------------------------
 def main() -> None:
     ap = argparse.ArgumentParser(description="BringPredictorVGC, Etapa 2")
-    ap.add_argument("comando", choices=["setup", "all", "test", "data", "bc", "vhat", "val", "rl", "tablas", "oraculo"])
+    ap.add_argument("comando", choices=["setup", "all", "test", "data", "bc", "vhat", "val", "rl", "tablas", "oraculo", "supervisar", "servir"])
     ap.add_argument("--smoke", action="store_true", help="presupuestos minimos (no es un resultado)")
     ap.add_argument("--force", action="store_true",
                     help="'test': repetir la corrida final; otros pasos: repetir trabajo ya completo")
@@ -337,7 +418,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=None, help="solo para 'rl' y 'val': correr una sola semilla")
     ap.add_argument("--resume", action="store_true",
                     help="solo para 'rl'/'all': seguir la corrida RL sin terminar (misma config) desde ckpt_resume.npz")
-    ap.add_argument("--pares", choices=["val", "test"], default="val", help="solo para 'oraculo'")
+    ap.add_argument("--pares", choices=["val", "test"], default="val", help="solo para 'oraculo' y 'supervisar'")
+    ap.add_argument("--puerto", type=int, default=8080, help="solo para 'servir': puerto del panel")
     a = ap.parse_args()
     # --- combinaciones no permitidas: mejor un error claro que ignorar la opcion ---
     if a.seed is not None and a.comando not in ("rl", "val"):
@@ -371,6 +453,10 @@ def main() -> None:
         guardar_tabla("val", a.smoke)
     elif a.comando == "oraculo":
         paso_oraculo(a.pares, a.smoke, fecha_limite)
+    elif a.comando == "servir":
+        paso_servir(a.puerto, a.smoke)
+    elif a.comando == "supervisar":
+        paso_supervisar(a.pares, a.smoke)
     elif a.comando == "tablas":
         guardar_tabla("val", a.smoke)
     elif a.comando == "all":

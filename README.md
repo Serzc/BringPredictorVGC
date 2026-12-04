@@ -19,6 +19,7 @@ python src/main.py test      # corrida FINAL en test: una sola vez (después de 
 ```
 
 - Etapa 3 (plan en `Research/ETAPA3_PLAN.md`): `python src/main.py oraculo [--pares val|test]` juega los 90 brings fijos por par contra Usage (config en `src/config/etapa3.yaml`; si se corta, se reanuda). Salida: `src/output/oraculo_<pares>_<fecha>/oraculo.csv`.
+- Capa de sistema: `python src/main.py servir` y abrir `http://localhost:8080`. Pegar mi equipo (export de Showdown) y las 6 especies del rival; **Recomendar** muestra el bring, el top 5 y las banderas del supervisor; **Jugar** juega N batallas en el Showdown local (lo arranca solo). Cada decision y batalla queda en `src/output/sistema_<fecha>/decisiones.jsonl` y los replays en `replays/`. `python src/main.py supervisar --pares val` corre el supervisor sin jugar y mide su deteccion contra el oraculo.
 - `python src/main.py all --smoke`: lo mismo con presupuestos mínimos (unos 70 s). **No es un resultado.**
 - Pasos sueltos: `python src/main.py data | bc | vhat | val | rl [--beta-H 0] | tablas`.
 - Tests: `python -m pytest` (incluye 20 comparaciones del parser contra replays anotados a mano).

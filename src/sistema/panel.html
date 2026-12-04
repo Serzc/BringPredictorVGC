@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>BringPredictorVGC: panel</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #1d2330; }
+  header { background: #1d2330; color: #fff; padding: 10px 20px; }
+  header small { color: #aab; }
+  main { display: grid; grid-template-columns: 380px 1fr; gap: 16px; padding: 16px 20px; }
+  section { background: #fff; border: 1px solid #dde; border-radius: 6px; padding: 12px 14px; margin-bottom: 16px; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  textarea { width: 100%; box-sizing: border-box; font: 12px monospace; }
+  button { padding: 6px 12px; margin-right: 6px; cursor: pointer; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #eee; }
+  .kpi { display: flex; gap: 12px; }
+  .kpi div { flex: 1; background: #f0f2f6; border-radius: 6px; padding: 8px; }
+  .kpi b { display: block; font-size: 20px; }
+  .flag { background: #fde8e8; color: #9b1c1c; border-radius: 4px; padding: 1px 5px; margin-right: 4px; font-size: 12px; }
+  .info { background: #eef; color: #335; border-radius: 4px; padding: 1px 5px; margin-right: 4px; font-size: 12px; }
+  .aceptar { color: #11663a; } .alertar { color: #a05a00; } .sustituir { color: #9b1c1c; }
+  #error { color: #9b1c1c; white-space: pre-wrap; }
+  svg { width: 100%; height: 120px; background: #fafbfc; }
+</style>
+</head>
+<body>
+<header><b>BringPredictorVGC</b>: operación y monitoreo del agente de bring <small id="sesion"></small></header>
+<main>
+<div>
+  <section>
+    <h2>Mi equipo (Export de Showdown)</h2>
+    <textarea id="equipo" rows="14" placeholder="Pegar el export de 6 Pokémon"></textarea>
+    <h2>Rival (6 especies)</h2>
+    <textarea id="rival" rows="3" placeholder="Incineroar, Garchomp, ..."></textarea>
+    <p>
+      <button onclick="recomendar()">Recomendar</button>
+      <button onclick="jugar()">Jugar</button>
+      <input id="n" type="number" min="1" max="50" value="5" style="width:50px"> batallas
+    </p>
+    <div id="estado"></div><div id="error"></div>
+  </section>
+  <section id="decision"><h2>Decisión</h2><p>Sin decisión todavía.</p></section>
+</div>
+<div>
+  <section>
+    <h2>Resumen de la sesión</h2>
+    <div class="kpi">
+      <div>Batallas<b id="k_n">0</b></div>
+      <div>Win rate<b id="k_wr">-</b></div>
+      <div>Decisiones<b id="k_d">0</b></div>
+      <div>Con banderas<b id="k_f">0</b></div>
+    </div>
+  </section>
+  <section><h2>Win rate acumulado y recompensa por batalla</h2><svg id="curva"></svg></section>
+  <section><h2>Estados críticos (decisiones con banderas)</h2><div id="criticos">Ninguno.</div></section>
+  <section><h2>Brings jugados</h2><div id="brings"></div></section>
+  <section><h2>Batallas</h2><div id="batallas"></div></section>
+</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const txt = b => b ? `${b.lideres.join(" + ")} | ${b.reservas.join(" + ")}` : "-";
+const banderas = f => (f.banderas || []).map(b => `<span class="flag">${esc(b)}</span>`).join("")
+                    + (f.informativas || []).map(b => `<span class="info">${esc(b)}</span>`).join("");
+
+async function pedir(ruta, cuerpo) {
+  $("error").textContent = "";
+  const r = await fetch(ruta, {method: "POST", body: JSON.stringify(cuerpo)});
+  const j = await r.json();
+  if (j.error) { $("error").textContent = j.error; return null; }
+  return j;
+}
+const cuerpo = () => ({equipo: $("equipo").value, rival: $("rival").value, n: +$("n").value});
+
+async function recomendar() {
+  const d = await pedir("/api/recomendar", cuerpo());
+  if (d) mostrar(d);
+  actualizar();
+}
+async function jugar() {
+  $("estado").textContent = "Jugando en el Showdown local...";
+  const d = await pedir("/api/jugar", cuerpo());
+  $("estado").textContent = d ? `Listo: ${d.batallas.length} batallas.` : "";
+  if (d && d.batallas.length) mostrar(d.batallas[0]);
+  actualizar();
+}
+
+function mostrar(d) {
+  const v = d.vista;
+  $("decision").innerHTML = `<h2>Decisión: <span class="${d.accion}">${d.accion}</span></h2>
+    <p><b>Bring final:</b> ${esc(txt(v.final))}</p>
+    <p>${banderas(d) || "Sin banderas."}</p>
+    <table><tr><th>#</th><th>Top 5 del agente</th><th>p</th></tr>
+    ${v.top5.map((b, i) => `<tr><td>${i + 1}</td><td>${esc(txt(b))}</td><td>${b.p}</td></tr>`).join("")}</table>
+    <p><small>Agente: ${esc(txt(v.agente))}<br>BC: ${esc(txt(v.bc))}<br>Tipos: ${esc(txt(v.tipos))}<br>
+    margen ${d.margen} · entropía ${d.entropia} · KL a BC ${d.kl_bc} · gap tipos ${d.gap_tipos} · gap v̂ ${d.gap_vhat}
+    ${d.tokens_unk.length ? "<br>No vistos en train: " + esc(d.tokens_unk.join(", ")) : ""}</small></p>`;
+}
+
+function curva(bat) {
+  const W = 600, H = 120, n = bat.length;
+  if (!n) { $("curva").innerHTML = ""; return; }
+  let g = 0, pts = [];
+  const x = i => n === 1 ? W / 2 : 10 + i * (W - 20) / (n - 1);
+  const barras = bat.map((b, i) => {
+    g += b.won; pts.push(`${x(i)},${H - 10 - (g / (i + 1)) * (H - 20)}`);
+    const h = b.reward * 15;
+    return `<rect x="${x(i) - 2}" y="${h > 0 ? H / 2 - h : H / 2}" width="4" height="${Math.abs(h) || 1}"
+            fill="${b.reward > 0 ? "#3a9" : b.reward < 0 ? "#d55" : "#999"}"/>`;
+  }).join("");
+  $("curva").setAttribute("viewBox", `0 0 ${W} ${H}`);
+  $("curva").innerHTML = `<line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="#ccc" stroke-dasharray="4"/>
+    ${barras}<polyline points="${pts.join(" ")}" fill="none" stroke="#1d2330" stroke-width="2"/>
+    <text x="4" y="12" font-size="10">WR acumulado (línea) · recompensa ±1 (barras) · línea punteada = 50 %</text>`;
+}
+
+async function actualizar() {
+  const j = await (await fetch("/api/decisiones")).json();
+  $("sesion").textContent = "· sesión " + j.sesion;
+  const filas = j.filas, bat = filas.filter(f => f.origen === "batalla");
+  const dec = filas.filter(f => f.origen === "recomendar");
+  const todas = dec.concat(bat);
+  $("k_n").textContent = bat.length;
+  $("k_wr").textContent = bat.length ? (bat.reduce((s, b) => s + b.won, 0) / bat.length).toFixed(3) : "-";
+  $("k_d").textContent = todas.length;
+  $("k_f").textContent = todas.filter(f => f.banderas.length).length;
+  curva(bat);
+  // una fila por decision (mismo equipo, rival y bring), no una por batalla
+  const vistas = new Set();
+  const crit = todas.filter(f => f.banderas.length).reverse().filter(f => {
+    const k = f.equipo + f.rival + f.bring_final;
+    return vistas.has(k) ? false : vistas.add(k);
+  }).slice(0, 15);
+  $("criticos").innerHTML = crit.length ? `<table><tr><th>Hora</th><th>Acción</th><th>Banderas</th><th>Bring final</th></tr>
+    ${crit.map(f => `<tr><td>${f.fecha.slice(11)}</td><td class="${f.accion}">${f.accion}</td><td>${banderas(f)}</td>
+    <td>${esc(txt(f.vista.final))}</td></tr>`).join("")}</table>` : "Ninguno.";
+  const cnt = {};
+  bat.forEach(b => { const k = txt(b.vista.final); cnt[k] = cnt[k] || {n: 0, w: 0}; cnt[k].n++; cnt[k].w += b.won; });
+  $("brings").innerHTML = Object.keys(cnt).length ? `<table><tr><th>Bring</th><th>Batallas</th><th>WR</th></tr>
+    ${Object.entries(cnt).sort((a, b) => b[1].n - a[1].n).map(([k, c]) =>
+      `<tr><td>${esc(k)}</td><td>${c.n}</td><td>${(c.w / c.n).toFixed(2)}</td></tr>`).join("")}</table>` : "Todavía no hay batallas.";
+  $("batallas").innerHTML = bat.length ? `<table><tr><th>Hora</th><th>Resultado</th><th>Turnos</th><th>Rival trajo</th><th>Replay</th></tr>
+    ${bat.slice(-20).reverse().map(b => `<tr><td>${b.fecha.slice(11)}</td>
+    <td>${b.reward > 0 ? "gana" : b.reward < 0 ? "pierde" : "empate"}</td><td>${b.turns}</td>
+    <td>${esc(txt(b.bring_rival_vista))}</td>
+    <td><a target="_blank" href="/replays/${encodeURIComponent(b.replay)}">ver</a></td></tr>`).join("")}</table>` : "";
+}
+actualizar();
+setInterval(actualizar, 3000);
+</script>
+</body>
+</html>

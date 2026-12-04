@@ -4,3 +4,17 @@ oraculo:
   seed: 0                # muestreo del rival Usage
   max_pairs: null        # null = todos los pares de la particion
   umbral_regret: 0.10    # "claramente suboptima" = regret > 0,10 (~3 EE)
+# Supervisor (plan §3.3). Decidido el 03-12-2026 con el oraculo de val (20 decisiones, 14 con regret > 0,10;
+# src/output/supervisor_val_20261203-145100/). Regla: solo cuentan las senales que siguieron al regret en val.
+supervisor:
+  activas: [S2, S3, S4]  # banderas que cuentan para la accion; S1 y S5 se registran como 'informativas'
+  tipos_gap: 0.5         # S4, la unica senal con evidencia: correlacion de rangos con el regret +0,52 en val.
+                         #   0,5 es un valor redondo cercano a la mediana del gap en val (no ajustado fino a 20 puntos)
+                         # S2 (tokens <UNK>) y S3 (ningun lider en comun con BC ni Tipos) no tienen umbral y no se
+                         #   activaron en val: se mantienen como reglas de seguridad para equipos fuera de distribucion
+  margen_min: 0.01       # S1, solo informativa: correlacion +0,15 con el regret (deberia ser negativa); el margen
+                         #   del agente es < 0,03 en todos los casos, la politica casi nunca esta "segura"
+  vhat_gap: 0.05         # S5, solo informativa: correlacion -0,18 (al reves); v-hat es debil (AUC 0,571 en val)
+  n_sustituir: 2         # banderas activas para reemplazar por el bring de Tipos. Ojo: en val Tipos promedia
+                         #   0,576 de WR segun el oraculo contra 0,596 del agente; sustituir no ayuda en promedio
+  seed_agente: 0         # checkpoint del agente que usa el sistema (el mismo evaluado en test)

@@ -49,8 +49,12 @@ CAMPOS_EVS = 6      # posicion de los stat points en el formato packed de Showdo
 # Equipos
 # ---------------------------------------------------------------------------
 def leer_mi_equipo(ruta: Path) -> str:
+    return equipo_desde_export(ruta.read_text(encoding="utf-8"))
+
+
+def equipo_desde_export(texto: str) -> str:
     """Texto de Export de Showdown -> equipo packed (lo que entiende el servidor)."""
-    mons = Teambuilder.parse_showdown_team(ruta.read_text(encoding="utf-8"))
+    mons = Teambuilder.parse_showdown_team(texto)
     if len(mons) != 6:
         raise SystemExit(f"Mi equipo tiene {len(mons)} Pokemon; hacen falta 6.")
     packed = Teambuilder.join_team(mons)
@@ -86,12 +90,16 @@ def sets_de_train() -> dict[str, list[tuple[str, str]]]:
 
 
 def completar_rival(ruta: Path) -> str:
+    return rival_desde_nombres(ruta.read_text(encoding="utf-8"))
+
+
+def rival_desde_nombres(texto: str, sets: dict | None = None) -> str:
     """Nombres de especie -> equipo packed completo con los sets mas comunes de train."""
-    nombres = [n.strip() for linea in ruta.read_text(encoding="utf-8").splitlines() for n in linea.split(",")]
+    nombres = [n.strip() for linea in texto.splitlines() for n in linea.split(",")]
     nombres = [n for n in nombres if n]
     if len(nombres) != 6:
         raise SystemExit(f"El rival tiene {len(nombres)} nombres; hacen falta 6.")
-    sets = sets_de_train()
+    sets = sets or sets_de_train()
     chunks, usados = [], set()
     for n in nombres:
         if to_id(n) not in sets:

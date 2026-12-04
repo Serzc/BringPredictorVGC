@@ -1,0 +1,857 @@
+% ============================================================================
+% Etapa 3: articulo final. BORRADOR asistido por IA (03-12-2026), a partir de
+% Pokemon AI Survey (E1).tex, (E2).tex, docs/ y src/output/. Revisar y reescribir
+% con voz propia antes de entregar. Las partes sin terminar estan marcadas con
+% \COMPLETAR{...} (salen en rojo en el PDF).
+% Figuras: subir a Overleaf los fig*.png de esta misma carpeta.
+% ============================================================================
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage{hyperref}
+
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.7}
+\renewcommand{\dbltopfraction}{0.9}
+\renewcommand{\dblfloatpagefraction}{0.7}
+
+\newcommand{\COMPLETAR}[1]{\textcolor{red}{\textbf{[COMPLETAR:} #1\textbf{]}}}
+
+\begin{document}
+
+\title{The state of ML in Pok\'emon: the benefits of a bring predictor\\
+\large Final report: formulation, results, system integration and validation}
+
+\author{\IEEEauthorblockN{Jos\'e Ignacio Madriz Ortiz}
+\IEEEauthorblockN{Sergio Andr\'es Z\'u\~niga Castillo}\\
+\text{Instituto Tecnol\'ogico de Costa Rica}\\
+\text{Escuela de Computaci\'on}
+}
+
+\maketitle
+
+\begin{abstract}
+At Team Preview in competitive Pok\'emon VGC, each player sees both six-Pok\'emon teams and commits four of
+their own, two of which lead: a choice among 90 alternatives that the literature has not measured in
+isolation. We formulate it as a two-step Markov Decision Process with a sparse terminal reward, pretrain a
+linear autoregressive policy by behaviour cloning on 4{,}831 human battles with partial labels, and refine it
+with REINFORCE and a KL penalty toward the cloned policy, playing battles in a local Pok\'emon Showdown server
+with a fixed heuristic battle policy on both sides. On 20 unseen test team pairs, evaluated once under a
+preregistered rule, the agent wins 59.5\% of 1{,}000 battles per pair against a usage-based rival (95\% $t$
+interval 0.561--0.629, three seeds), clearing the 55\% threshold; it beats random and usage-based brings, improves
+marginally over behaviour cloning and ties a type-matchup heuristic. An exhaustive oracle that plays all 90
+brings shows that the agent's bring is still about 22 points below the best bring of each matchup on
+validation. We wrap the policy in a monitoring service with a rule-based supervisor and test it outside its
+training conditions. \COMPLETAR{one sentence with the out-of-distribution result (C1--C5) and the test-split
+supervisor result.}
+\end{abstract}
+
+\begin{IEEEkeywords}
+Pok\'emon VGC, Reinforcement Learning, Behaviour Cloning, Team Preview, Bring selection, Robustness
+\end{IEEEkeywords}
+
+% ============================================================================
+\section{Introduction}
+% ============================================================================
+Pok\'emon VGC (Video Game Championships) is the official competitive format of the franchise: double battles
+between two teams of six Pok\'emon, of which each player brings four \cite{vgchandbook}. Every match opens with
+\emph{Team Preview}: both players see each other's full team and simultaneously choose their \emph{bring}, the
+four Pok\'emon they will use, two of which start on the field (the \emph{leads}) and two of which wait on the
+bench (the \emph{reserves}). The choice is made once, is hidden from the opponent until the battle starts, and
+constrains every turn that follows. Reis et al.\ describe it as a ``system governed by interdependence'':
+knowing how to play is needed to pick units well, and knowing what the opponent will pick changes how the game
+is played \cite{reis2021}.
+
+The decision is small enough to enumerate. Choosing 2 leads out of 6 and then 2 reserves out of the remaining
+4 gives
+\begin{equation}
+|\mathcal{B}| = \binom{6}{2}\binom{4}{2} = 15 \times 6 = 90
+\label{eq:actionspace}
+\end{equation}
+possible brings per player \cite{angliss2026}. The order inside the lead pair or inside the reserve pair does
+not matter, which is why combinations and not permutations appear in (\ref{eq:actionspace}).
+
+This report closes a three-stage project. Stage 1 surveyed the literature and proposed the formulation; Stage 2
+trained and evaluated the agent; Stage 3 integrates the policy into a usable, observable system and tests it
+outside the conditions it was trained in. This document summarises the whole process with a focus on results.
+
+\subsection{Research question}
+\emph{Can a reinforcement-learning policy that sees both full teams select a bring that wins at least 55\% of
+battles against a population-usage baseline, when both sides play the battle with the same fixed policy?}
+
+The 55\% threshold is the win rate at which the balance literature treats a strategy as dominant
+(\texttt{MAX\_WIN\_RATE} $=0.55$ in the VGC AI Competition framework \cite{reis2021}). The ``population-usage
+baseline'' is a rival that brings what human players usually bring with those Pok\'emon
+(Section~\ref{sec:baselines}). Fixing the battle policy on both sides removes battle skill from the comparison,
+so any difference in win rate is attributable to the bring alone.
+
+\subsection{Contributions}
+\begin{enumerate}
+\item A formulation of Team Preview as an isolated two-step MDP, with a partial-label objective that uses every
+logged battle even when the bring is not fully revealed.
+\item A preregistered, multi-seed evaluation in a real simulator, with paired comparisons against four baselines.
+\item An exhaustive 90-bring oracle that measures how far the learned bring is from the best possible one.
+\item A monitoring service with a rule-based supervisor whose flags are calibrated against that oracle.
+\end{enumerate}
+
+% ============================================================================
+\section{State of the art}
+\label{sec:related}
+% ============================================================================
+Stage 1 reviewed fourteen works along three axes: the problem domain, reinforcement-learning techniques, and
+the available environments and data. This section keeps only what bears on the results.
+
+\subsection{Battling is mature; the bring is not}
+Battle-playing agents have progressed quickly. Early deep RL learned type advantage and switching without
+domain knowledge \cite{simoes2020}; self-play policy optimisation reached competitive ladder ratings at modest
+cost \cite{huang2019}; offline RL with transformers reached the top 10\% of human players in singles
+\cite{grigsby2025}; and search-based agents with opponent-set prediction exceed 80\% GXE in Generation 9
+singles \cite{karten2026}. Most of these agents play \emph{singles}, where all six Pok\'emon are used and there
+is no bring to choose.
+
+Table~\ref{tab:bring} summarises how the reviewed systems treat Team Preview. Only three touch it: Reis et al.\
+specify a Selection Phase but implement no agent \cite{reis2021}; Rodriguez et al.\ mention a genetic-algorithm
+recommendation without reporting results \cite{rodriguez2024}; and VGC-Bench, the only benchmark in the
+official doubles format, folds the bring into the battle policy as two joint switch-in actions, without a
+separate objective or metric \cite{angliss2026}. The bring is therefore \emph{made} by current agents but never
+\emph{isolated} or \emph{measured}. That is the gap this work addresses.
+
+\begin{table}[!t]
+\centering
+\caption{How the reviewed systems treat the bring decision.}
+\label{tab:bring}
+\footnotesize
+\begin{tabular}{@{}p{2.3cm}p{5.6cm}@{}}
+\toprule
+Work & Treatment of Team Preview \\
+\midrule
+\cite{simoes2020,huang2019} & No decision: tiny teams or singles. \\
+\cite{grigsby2025,karten2026} & Singles: all six are used; no bring. \\
+\cite{reis2024,reis2025} & Team building or rule balance; battle policy frozen. \\
+\cite{reis2021} & Selection Phase specified; no agent, no results. \\
+\cite{rodriguez2024} & GA recommendation mentioned; no results. \\
+\cite{angliss2026} & Folded into the battle policy; not isolated or measured. \\
+\cite{oblander2025} & Models the six-team choice, never the four brought. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Design choices inherited from the literature}
+\begin{itemize}
+\item \textbf{Freeze the battle policy.} Reis et al.\ fix an existing battle agent to study the decisions
+around it \cite{reis2024,reis2025}. We do the same, which is what allows the bring to be isolated.
+\item \textbf{Learn from human logs first.} The VGC-Bench log set (open team sheets, Regulation M-A) is the only
+large public source of human brings in this format \cite{angliss2026}; behaviour cloning on it gives the policy
+a human prior before RL.
+\item \textbf{A learned matchup model.} Oblander's bilinear antisymmetric model predicts the winner from two team
+representations \cite{oblander2025}. We reuse its form for a planner baseline, never as the agent's reward.
+\item \textbf{Counter-selection.} Choosing a sub-team in response to an opponent's visible roster is a known game
+class \cite{crane2021}; in VGC the reserves are where a player holds the answer to the opponent's expected leads.
+\end{itemize}
+
+% ============================================================================
+\section{Methodology}
+\label{sec:method}
+% ============================================================================
+This section explains every equation used, what each variable is, and why the formulation takes that form.
+Table~\ref{tab:decisions} at the end collects the main decisions and the alternatives we rejected.
+
+\subsection{The problem, abstracted}
+A VGC battle is a two-player, zero-sum, partially observable stochastic game \cite{angliss2026}. With open team
+sheets, both team configurations $c_1$ and $c_2$ are visible at Team Preview: for each Pok\'emon, its species,
+item, ability and four moves. Each player $i$ picks a bring $b_i \in \mathcal{B}$ (\ref{eq:actionspace}). We want
+a policy $\rho(b_1 \mid c_1, c_2)$, a probability distribution over the 90 brings given both teams, that
+maximises the probability of winning when the battle itself is played by a fixed battle policy $\pi_b$ on both
+sides. Here $\pi_b$ is poke-env's \texttt{SimpleHeuristicsPlayer} from the VGC-Bench fork, with one change:
+it mega-evolves as soon as it can, which the original never does.
+
+\subsection{The bring as a Markov Decision Process}
+\label{sec:mdp}
+A Markov Decision Process (MDP) is a tuple $\mathcal{M} = \langle \mathcal{S}, \mathcal{A}, T, R, \gamma \rangle$:
+states, actions, transition probabilities, reward and discount factor. A two-player game is not an MDP, because
+the outcome depends on what the other player does. We turn it into one by fixing the rival: its bring is sampled
+from the stochastic Usage policy and its battle is played by $\pi_b$. The rival then becomes part of the
+environment's randomness, and only one agent remains, the same device used by \cite{reis2024,reis2025}.
+
+\paragraph{State}
+\begin{equation}
+s_t = \langle c_{\text{self}},\, c_{\text{opp}},\, m,\, \ell_t \rangle .
+\label{eq:state}
+\end{equation}
+$c_{\text{self}}$ and $c_{\text{opp}}$ are the two team sheets. $m$ are metagame statistics, computed on the
+training window only: for each species, how often human players use it as a lead, as a reserve or leave it out
+(Section~\ref{sec:features}). $\ell_t$ is the lead pair already committed; it is empty at $t=0$.
+
+\paragraph{Information denied to the agent}
+Deciding what the agent may \emph{not} see is as important as what it sees, because in this domain several
+observable quantities leak the outcome:
+\begin{itemize}
+\item \emph{The rival's bring in this episode.} It is chosen simultaneously and hidden; giving it would be target leakage.
+\item \emph{How many Pok\'emon were revealed, battle length.} Winners reveal their full bring 73.6\% of the time and
+losers 94.7\%: both are proxies for the result.
+\item \emph{Result, rating, player names.} Leakage, or irrelevant to the decision.
+\item \emph{Best-of-three history.} Keeping only the current game keeps the process Markovian; we declare it as a limitation.
+\item \emph{Statistics computed on validation or test.} Temporal leakage.
+\end{itemize}
+
+\paragraph{Actions}
+The decision is split in two steps. At $t=0$ the agent picks the lead pair $a_0$ among the 15 pairs of its six
+Pok\'emon. At $t=1$ it picks the reserve pair $a_1$ among the $\binom{4}{2}=6$ pairs of the four that remain.
+The composition $(a_0, a_1)$ is the bring, so the set of reachable brings is still the 90 of
+(\ref{eq:actionspace}). We factorise because leads and reserves play different roles: leads meet the rival's leads
+immediately, while reserves answer what comes next. The factorisation also lowers the number of options per step
+from 90 to at most 15.
+
+\paragraph{Transitions}
+$t=0 \to 1$ is deterministic: $\ell_1 \leftarrow a_0$. $t=1 \to$ terminal plays a full battle in a local Showdown
+server (commit \texttt{913da36}) with $\pi_b$ on both sides and the rival's bring sampled from Usage. The
+transition is stochastic because of damage rolls, accuracy, secondary effects, speed ties and the rival's bring.
+
+\paragraph{Reward}
+\begin{equation}
+R(s_0,a_0)=0, \qquad
+R(s_1,a_1) =
+\begin{cases}
++1 & \text{win},\\
+-1 & \text{loss},\\
+\phantom{+}0 & \text{draw or more than 50 turns}.
+\end{cases}
+\label{eq:reward}
+\end{equation}
+The reward is sparse (only at the end) and terminal. We use no reward shaping: the episode is only two decisions
+long, so there is no credit-assignment gap to bridge, and shaped rewards in this domain have been exploited by
+agents \cite{reis2025,karten2026}. The 50-turn cap only protects against stuck battles; no evaluation ever
+reached it.
+
+\paragraph{Discount and horizon}
+The horizon is $H=2$ and we use $\gamma=1$. With a finite horizon and a reward only at the end, any
+$\gamma \in (0,1]$ multiplies the return by the same positive constant, so it cannot change which policy is
+optimal. With $\gamma=1$ the value of a policy $\rho$ in a state has a direct reading:
+\begin{equation}
+V^{\rho}(s_0) = \mathbb{E}_\rho[R] = (+1)\,P(\text{win}) + (-1)\,P(\text{loss}) = 2P(\text{win}) - 1 ,
+\label{eq:value}
+\end{equation}
+using $P(\text{win}) + P(\text{loss}) = 1$ when there are no draws. Maximising $V$ is therefore exactly
+maximising the win rate, which is the quantity in the research question.
+
+\subsection{Observability and partial labels}
+\label{sec:partial}
+To learn from human play we need each player's bring from the logs. A log records the two leads exactly, because
+they appear at the start of the battle, but a reserve appears only if it entered the field. A battle can end
+before that happens. The observation of a logged bring is therefore
+\begin{equation}
+o = \langle L, V \rangle, \qquad |L|=2,\quad V \subseteq c \setminus L,\quad v = |V| \in \{0,1,2\},
+\label{eq:obs}
+\end{equation}
+where $L$ is the observed lead pair, $V$ the set of reserves that were revealed, and $c$ the player's six-Pok\'emon
+team. Over the 13{,}810 logged player-brings, 84.1\% have $v=2$ (complete), 12.0\% have $v=1$ and 3.9\% have
+$v=0$. Because disclosure correlates with losing, discarding incomplete records would bias the data toward
+losing brings. We keep them as \emph{partial labels}: the set of brings consistent with what was seen,
+\begin{equation}
+\mathcal{C}(o) = \{\, b=(L,R) \;:\; V \subseteq R \subseteq c \setminus L \,\}, \qquad
+|\mathcal{C}(o)| = \binom{4-v}{2-v} .
+\label{eq:consistent}
+\end{equation}
+$R$ is the reserve pair. The condition reads: the leads are the observed ones, and the reserves contain every
+revealed reserve and are drawn from the four non-leads. If both reserves were revealed ($v=2$) there is one
+consistent bring; if one was revealed ($v=1$), the other is any of the 3 remaining non-leads; if none ($v=0$),
+any of the $\binom{4}{2}=6$ pairs. The parser that extracts $o$ from the logs was checked against 20 training
+replays annotated by hand (10 by each author): leads and revealed reserves matched in all 20.
+
+\subsection{State features}
+\label{sec:features}
+The policy does not read raw team sheets. Each Pok\'emon $x$ of the agent's team is described by a fixed
+vector $\phi_x$, computed against the full rival team $c_{\text{opp}}$.
+
+\paragraph{Usage statistics}
+For each species $x$, we count how often it is a lead, a reserve or left out in the training logs. Incomplete
+records contribute \emph{fractional} counts: a non-lead in a record with $v<2$ counts as a reserve with the
+fraction of brings in $\mathcal{C}(o)$ in which it is a reserve. The rates are smoothed toward the uniform
+prior $1/3$ per role (2 of 6 Pok\'emon play each role on average):
+\begin{equation}
+\hat P(\text{role} \mid x) = \frac{n_{\text{role}}(x) + \kappa \cdot \tfrac{1}{3}}{n(x) + \kappa},
+\qquad \kappa = 5,
+\label{eq:usage}
+\end{equation}
+where $n(x)$ is the number of times species $x$ appears in a training team and $n_{\text{role}}(x)$ its
+(fractional) count in that role. The pseudo-counts $\kappa$ keep rare species from getting extreme rates from
+a handful of battles. For a training record, the counts of its own battle are subtracted before computing its
+features (leave-one-out), so the label cannot leak into the input. A fourth feature,
+$\log(1+n(x))/\log(1+n_{\max})$, says how common the species is.
+
+\paragraph{Type matchups}
+Let $e(t, Y)$ be the damage multiplier of attack type $t$ against a Pok\'emon with types $Y$ (the standard type
+chart: 0, 0.25, 0.5, 1, 2 or 4). For the agent's Pok\'emon $x$ with damaging move types $\mathrm{atk}(x)$ and
+types $Y_x$, and each rival $y$:
+\begin{align}
+\mathrm{off}(x) &= \frac{1}{6}\sum_{y \in c_{\text{opp}}} \max_{t \in \mathrm{atk}(x)} e(t, Y_y), \label{eq:off}\\
+\mathrm{def}(x) &= \frac{1}{6}\sum_{y \in c_{\text{opp}}} \max_{t \in Y_y} e(t, Y_x). \label{eq:def}
+\end{align}
+$\mathrm{off}(x)$ is how hard $x$ can hit the rival team on average, using its best move against each rival.
+$\mathrm{def}(x)$ is how hard the rival team's own types hit $x$; higher means a weakness.
+
+\paragraph{Feature vector}
+$\phi_x$ concatenates the log of the three usage rates, the normalised usage, $\mathrm{off}(x)$, $\mathrm{def}(x)$
+and a one-hot vector of the species (\texttt{<UNK>} for species not seen in training).
+
+\subsection{Policy}
+The policy is a linear, autoregressive softmax with two parameter vectors, $\theta_L$ for leads and $\theta_R$
+for reserves:
+\begin{equation}
+\pi_\theta(p, r \mid s) =
+\underbrace{\frac{\exp\big(\sum_{x\in p}\theta_L^\top\phi_x\big)}{\sum_{p'}\exp\big(\sum_{x\in p'}\theta_L^\top\phi_x\big)}}_{\pi_\theta(a_0 = p \mid s_0)}
+\;\cdot\;
+\underbrace{\frac{\exp\big(\sum_{x\in r}\theta_R^\top\phi_x\big)}{\sum_{r' \mid p}\exp\big(\sum_{x\in r'}\theta_R^\top\phi_x\big)}}_{\pi_\theta(a_1 = r \mid s_1)} .
+\label{eq:policy}
+\end{equation}
+The score of a lead pair $p$ is the sum of the scores of its two Pok\'emon, $\theta_L^\top\phi_x$, and the
+softmax turns the 15 scores into probabilities. Given $p$, the 6 reserve pairs among the remaining four are
+scored the same way with $\theta_R$; pairs that reuse a lead are masked out. The product is the probability of
+the full bring. Because each pair's score is a sum over its members, the model cannot represent synergy between
+two specific Pok\'emon; this keeps it small ($2 \times 258 = 516$ parameters, trained in NumPy with hand-written
+gradients, no GPU) and is declared as a limitation. At evaluation the policy is played greedily: the best lead
+pair first and, given it, the best reserve pair.
+
+\subsection{Behaviour cloning}
+The policy is first fitted to human brings, which gives the policy $\rho_{BC}$. With partial labels, the
+likelihood of a record is the probability of the whole consistent set:
+\begin{equation}
+\mathcal{L}_{BC}(\theta) = -\sum_{o \in \mathcal{D}} \log \sum_{b \in \mathcal{C}(o)} \pi_\theta(b \mid s) .
+\label{eq:partial}
+\end{equation}
+$\mathcal{D}$ is the set of logged brings in the training window (both sides of every battle). When
+$|\mathcal{C}(o)|=1$ this is ordinary cross-entropy; otherwise the model is free to spread probability among
+the consistent brings, and since $\mathcal{C}(o)$ always contains the true bring it is never trained against a
+wrong target. Training runs up to 40 epochs with early stopping (patience 5) on the validation loss of complete
+records, with three seeds.
+
+\subsection{Reinforcement learning}
+The RL agent starts from $\rho_{BC}$ and plays real battles. Each update uses a batch of $N=128$ episodes and
+minimises
+\begin{equation}
+\begin{split}
+\mathcal{L}(\theta) = &-\frac{1}{N}\sum_{i=1}^{N} (R_i - \bar R)\,\log\pi_\theta(b_i \mid s_i)\\
+&-\beta_H\,\frac{1}{N}\sum_{i} \mathcal{H}\big[\pi_\theta(\cdot\mid s_i)\big]
++\beta_{KL}\,\frac{1}{N}\sum_{i} \mathrm{KL}\big(\pi_\theta(\cdot\mid s_i)\,\|\,\rho_{BC}(\cdot\mid s_i)\big).
+\end{split}
+\label{eq:rl}
+\end{equation}
+
+\paragraph{First term (REINFORCE)}
+$R_i$ is the reward of episode $i$ and $b_i$ the bring that was played. The policy-gradient theorem gives
+$\nabla_\theta \mathbb{E}[R] = \mathbb{E}[R\,\nabla_\theta\log\pi_\theta(b\mid s)]$: increasing the log-probability
+of a bring in proportion to the reward it obtained climbs the expected reward. With a two-step episode and a
+terminal reward, the Monte Carlo return is simply $R_i$, exact and unbiased, so bootstrapped methods (Q-learning,
+actor-critic with a learned value) would add bias without saving any samples. $\bar R$ is the mean reward of the
+batch, a \emph{baseline}: since $\mathbb{E}[\nabla_\theta \log\pi_\theta] = \sum_b \nabla_\theta\pi_\theta(b) =
+\nabla_\theta 1 = 0$, subtracting a constant does not change the expected gradient but reduces its variance. In
+words: a win pushes the played bring up only if wins are rarer than average in the batch.
+
+\paragraph{Second term (entropy)}
+$\mathcal{H}[\pi] = -\sum_b \pi(b)\log\pi(b)$ is the entropy of the policy over the 90 brings, maximal
+($\ln 90 \approx 4.50$) when the policy is uniform. Rewarding it with weight $\beta_H$ keeps the policy from
+collapsing onto one bring too early; this is how exploration is configured.
+
+\paragraph{Third term (KL anchor)}
+$\mathrm{KL}(\pi\,\|\,\rho_{BC}) = \sum_b \pi(b)\,(\log\pi(b) - \log\rho_{BC}(b))$ measures how far the agent has
+moved from the human prior. Penalising it with $\beta_{KL}$ keeps the agent close to brings humans actually use,
+and is meant to limit exploitation of the weaknesses of $\pi_b$ (Section~\ref{sec:ethics}).
+
+Table~\ref{tab:hyper} lists the configuration. All three terms share the form
+$\sum_b w_b \log\pi_\theta(b)$, so one gradient routine serves all of them; it is checked against finite
+differences in the test suite.
+
+\begin{table}[!t]
+\centering
+\caption{RL training configuration and budget.}
+\label{tab:hyper}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Optimiser & Adam, $\eta = 0.003$, gradient clip 1.0 \\
+Batch & 128 episodes (8 concurrent battles) \\
+$\beta_H$ / $\beta_{KL}$ & 0.01 (sweep $\{0, 0.01\}$) / 0.1 \\
+Budget & 50{,}048 episodes per seed, 3 seeds \\
+Training pairs & 200 train pairs, random side \\
+Checkpoint & best validation win rate, every 2{,}000 episodes \\
+Hardware & Intel i5-10400F (6 cores), 16 GB RAM, no GPU \\
+Wall time per seed & 28--48 min (training 14--26 min) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Learned matchup evaluator}
+Following \cite{oblander2025}, a model $\hat v$ estimates the probability that bring $b_1$ beats bring $b_2$:
+\begin{equation}
+\hat v(b_1, b_2) = \sigma\big(f(b_1)^\top M f(b_2)\big), \qquad M = A - A^\top .
+\label{eq:bilinear}
+\end{equation}
+$f(b) \in [0,1]^{16}$ is a learned representation of a bring (embeddings of species, item, ability and moves,
+summed over leads and reserves and passed through a small network), $\sigma$ is the logistic function and $M$
+is antisymmetric ($M^\top = -M$). Antisymmetry makes $f(b_1)^\top M f(b_2) = -f(b_2)^\top M f(b_1)$, so
+$\hat v(b_1,b_2) + \hat v(b_2,b_1) = 1$ exactly: the model cannot claim that both sides are favourites. Because
+the logs give partial brings, the probability of the observed winner is marginalised over the consistent sets
+$\mathcal{C}(o_1)\times\mathcal{C}(o_2)$ with uniform weights. $\hat v$ is only used by the planner baseline; it is
+never the agent's reward, because training and evaluating on the same learned function would be circular.
+
+\subsection{Baselines}
+\label{sec:baselines}
+\begin{itemize}
+\item \textbf{Random}: uniform over the 90 brings. Answers ``did the agent learn anything?''
+\item \textbf{Usage}: scores each bring by how typical it is,
+\begin{equation}
+\mathrm{score}(b) = \sum_{x \in L}\log\hat P(\text{lead}\mid x) + \sum_{x \in R}\log\hat P(\text{res.}\mid x)
++ \sum_{x \notin b}\log\hat P(\text{out}\mid x),
+\label{eq:usagescore}
+\end{equation}
+with the rates of (\ref{eq:usage}). \emph{Usage-argmax} plays the highest score (the literature baseline).
+\emph{Usage (stochastic)} samples from $\mathrm{softmax}(\mathrm{score})$; it is the \textbf{rival in every
+evaluation}, because it behaves like a population of human players.
+\item \textbf{Tipos}: a hand-written heuristic. Each Pok\'emon gets $\mathrm{off}(x) - \mathrm{def}(x)$
+from (\ref{eq:off})--(\ref{eq:def}); the four best are brought and the two best lead. Answers ``was learning
+worth it, or does a simple rule do as well?''
+\item \textbf{BC}: $\rho_{BC}$ played greedily. Answers ``did RL add anything over imitation?''
+\item \textbf{Planner-$\hat v$}: $\arg\max_{b_1}\sum_{b_2} q_{\text{Usage}}(b_2)\,\hat v(b_1,b_2)$, the bring
+with the best expected $\hat v$ against the Usage distribution.
+\end{itemize}
+
+\subsection{Data, splits and evaluation protocol}
+We use the Regulation M-A open-team-sheet logs of \cite{angliss2026}: 6{,}902 valid battles. The split is
+\emph{temporal} and by best-of-three series, so that games of one series never fall in two splits: train
+4{,}831 battles (11-04 to 25-05-2026), validation 1{,}036 (25-05 to 05-06) and test 1{,}035 (05-06 to 20-06).
+Evaluation uses frozen \emph{team pairs}: 10 from validation and 20 from test, none of whose teams appear in
+train.
+
+Each method plays the stochastic Usage rival for 1{,}000 battles per test pair, 500 on each side (200 per
+validation pair). For pair $j$ and seed $k$ the win rate is $\hat p_{jk} = \text{wins}/n$. We average over seeds,
+$\bar p_j = \frac{1}{K}\sum_k \hat p_{jk}$, and report the mean over the $J=20$ pairs with a $t$ interval,
+\begin{equation}
+\bar p \pm t_{0.975,\,J-1}\,\frac{s}{\sqrt{J}}, \qquad \bar p = \frac{1}{J}\sum_j \bar p_j ,
+\label{eq:tint}
+\end{equation}
+where $s$ is the standard deviation of the $\bar p_j$. The unit is the pair, not the battle: battles within a
+pair are not independent samples of the population of matchups. Comparisons between methods are
+\emph{paired}: $d_j = \bar p_j^{\text{agent}} - \bar p_j^{\text{ref}}$ on the same pairs, reported as
+$\bar d \pm 1.96\,\mathrm{SE}$. Pairing removes the variation due to how easy each matchup is.
+
+The \textbf{preregistered rule}, committed before test was opened, states that the agent beats 55\% only if the
+lower bound of (\ref{eq:tint}) exceeds 0.55. Test was run once and nothing was changed afterwards.
+
+\subsection{Key decisions}
+\begin{table*}[!t]
+\centering
+\caption{Main design decisions and the alternatives rejected.}
+\label{tab:decisions}
+\footnotesize
+\begin{tabular}{@{}p{3.2cm}p{4.2cm}p{9.2cm}@{}}
+\toprule
+Decision & Chosen & Rejected alternatives and why \\
+\midrule
+Problem framing & Two-step MDP, fixed rival and $\pi_b$ &
+Two-player Markov game with equilibrium: a $90\times90$ payoff matrix per pair with noisy entries, too costly.
+Team Preview inside the battle MDP (as VGC-Bench): requires training $\pi_b$ and does not isolate the bring. \\
+Action space & 15 leads $\times$ 6 reserves & One 90-armed contextual bandit: same policies, but does not separate leads from reserves.
+Leads only (15): not the decision players face, and not comparable with \cite{angliss2026}. \\
+Reward & $\pm1$ terminal, no shaping & Shaped rewards (damage, KOs): exploitable \cite{reis2025,karten2026}.
+$R=\hat v$: would optimise a weak learned proxy and evaluation would be circular. \\
+$\gamma$ & 1 & Any $\gamma<1$ only rescales the return here; $\gamma=1$ keeps $V = 2P(\text{win})-1$. \\
+Labels & Partial labels via $\mathcal{C}(o)$ & Dropping incomplete records: biases data toward losers (disclosure correlates with losing). \\
+Policy & Linear softmax, NumPy & Transformer or DeepSets set encoder (the Torch pilot): about 9.7k training examples do not justify it; the linear model has exact, finite-difference-checked gradients, no heavy dependencies, and every weight can be inspected. \\
+Algorithm & REINFORCE + baseline + KL & DQN or actor-critic: bootstrapping adds bias; the 2-step return is already exact. PPO: adds machinery for a one-shot decision. \\
+Split & Temporal, by series & Random split: games of one series and later metagame would leak into train. \\
+Unit of analysis & Team pair, paired differences & Per-battle intervals: overstate certainty (battles of a pair are correlated). \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ============================================================================
+\section{Results}
+\label{sec:results}
+% ============================================================================
+
+\subsection{Main result}
+Table~\ref{tab:test} and Fig.~\ref{fig:test} give the test win rates. The agent wins 59.5\% with a lower bound
+of 0.561, and therefore beats 55\% under the preregistered rule. The standard deviation across seeds is 0.013.
+All 12 evaluations completed with 20{,}000 battles each and no draws or timeouts.
+
+\begin{table}[!t]
+\centering
+\caption{Test win rate against stochastic Usage (20 unseen pairs, 1{,}000 battles each).}
+\label{tab:test}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Method & Seeds & Mean & $t_{95}$ & SD seeds \\
+\midrule
+RL agent & 3 & \textbf{0.595} & 0.561--0.629 & 0.013 \\
+BC & 3 & 0.561 & 0.520--0.603 & 0.012 \\
+Tipos & 1 & 0.561 & 0.517--0.606 & -- \\
+Usage-argmax & 1 & 0.531 & 0.480--0.581 & -- \\
+Planner-$\hat v$ & 1 & 0.506 & 0.463--0.550 & -- \\
+Random & 3 & 0.492 & 0.455--0.528 & 0.002 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig1_test_winrate.png}
+\caption{Test win rate against stochastic Usage: mean over 20 pairs and $t$ 95\% interval. Dashed line: the preregistered 0.55 threshold.}
+\label{fig:test}
+\end{figure}
+
+\subsection{Paired comparisons}
+Table~\ref{tab:diff} and Fig.~\ref{fig:diff} compare the agent with each baseline on the same 20 pairs. The agent
+is clearly better than Random and better than Usage-argmax. Its gain over BC, about 3.4 points, is at the limit
+of what 20 pairs can resolve: the interval just excludes zero with $1.96\,\mathrm{SE}$ and includes it with a
+$t_{19}$ multiplier. Against Tipos the difference is compatible with zero (Fig.~\ref{fig:tipos}: the agent is ahead
+on 12 pairs and behind on 8), and BC and Tipos are equal ($+0.000 \pm 0.031$).
+
+\begin{table}[!t]
+\centering
+\caption{Agent minus reference on the 20 test pairs.}
+\label{tab:diff}
+\footnotesize
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Reference & Mean $\pm$ SE & 95\% interval ($1.96\,\mathrm{SE}$) \\
+\midrule
+Random & $+0.103\pm0.024$ & $+0.057$ to $+0.149$ \\
+Usage-argmax & $+0.065\pm0.030$ & $+0.006$ to $+0.123$ \\
+BC & $+0.034\pm0.017$ & $+0.000$ to $+0.067$ \\
+Tipos & $+0.034\pm0.021$ & $-0.007$ to $+0.074$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig2_diferencias.png}
+\caption{Paired differences, agent minus reference (mean $\pm 1.96\,$SE over 20 pairs).}
+\label{fig:diff}
+\end{figure}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig3_agente_vs_tipos_por_par.png}
+\caption{Agent minus Tipos on each test pair (agent averaged over three seeds). Orange: pairs where the agent loses.}
+\label{fig:tipos}
+\end{figure}
+
+\subsection{Training stability and exploration}
+Fig.~\ref{fig:curves} shows validation win rate, policy entropy and KL to $\rho_{BC}$ during training. Validation
+win rate rises from about 0.50 to 0.60--0.62 in every run. The final result is stable across seeds (SD 0.013),
+but training is not: the best validation checkpoint fell at very different points (episodes 42{,}112, 50{,}048 and
+24{,}064), and seed 2 dropped from 0.605 to 0.578 by the end, which is why the checkpoint is chosen on validation.
+The exploration sweep ($\beta_H = 0$ against $0.01$, one seed) shows no measurable difference: 0.525 against 0.539
+at 15k episodes and 0.623 against 0.616 at the best checkpoint, with a standard error near 0.04 per validation
+evaluation. Entropy only falls from about 4.2 to 4.0, close to the maximum $\ln 90$: at this weight the entropy
+bonus barely matters, and the policy stays broad during training even though it is evaluated greedily. The KL
+grows to 0.09--0.11, so the agent moves only moderately away from the human prior.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.85\textwidth]{fig4_curvas.png}
+\caption{Training: validation win rate (10 pairs, 200 battles each), policy entropy and KL to $\rho_{BC}$. Blue: $\beta_H = 0.01$, three seeds; orange: $\beta_H = 0$, seed 0. Dashed line: 15k episodes.}
+\label{fig:curves}
+\end{figure*}
+
+\subsection{Learned behaviour}
+\paragraph{Episode length} Battles under $\pi_b$ are short: the median is 3 to 5 turns per pair for every method.
+This suggests that under the heuristic player the leads decide much of the outcome, which may explain why a
+type-matchup rule does as well as the agent.
+
+\paragraph{Failure cases} Averaged over pairs the seeds agree, but single pairs can differ: on test pair 0 two
+seeds win 72\% and the third 49\%; on pair 1 the seeds win 47\%, 63\% and 42\% while Tipos wins 70\%. On pair 6
+every method wins between 47\% and 55\%: that matchup is hard for all of them. The greedy agent uses a single
+bring per side in every pair, so these differences come from which bring each seed converged to.
+
+\paragraph{Imitation of humans} On 2{,}070 test player-brings, $\rho_{BC}$ predicts the exact lead pair 14.4\% of
+the time (chance 6.67\%) and a full bring consistent with the log 4.6\% of the time (chance 1.11\%).
+
+\paragraph{Validation versus test} On validation Usage-argmax scored below Random (0.467 against 0.553); on test the
+order reversed (0.531 against 0.492, Fig.~\ref{fig:valtest}). With 10 pairs, the validation result was most likely
+noise, which is why every conclusion rests on paired differences.
+
+\paragraph{The learned evaluator} The planner falls 5.5 points below BC. With validation accuracy 0.548 and AUC
+0.571, $\hat v$ is too weak to plan with. These numbers are not comparable with the 0.664 accuracy of
+\cite{oblander2025}, which uses different data, format and labels.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig5_val_vs_test.png}
+\caption{Win rate of each method on validation (10 pairs) and test (20 pairs).}
+\label{fig:valtest}
+\end{figure}
+
+\subsection{How far from the best bring? The 90-bring oracle}
+\label{sec:oracle}
+The comparisons above are relative to other methods. To measure the agent against the best possible bring, we
+built an \emph{oracle}: for each pair and side, every one of the 90 brings is played 200 times against the Usage
+rival. This gives an estimated win rate $\widehat{W}(b)$ per bring and the \emph{regret} of the agent's choice
+$b^{\text{agent}}$:
+\begin{equation}
+\mathrm{regret} = \max_{b \in \mathcal{B}} \widehat{W}(b) - \widehat{W}(b^{\text{agent}}) .
+\label{eq:regret}
+\end{equation}
+Each side of a pair is a separate decision (each player has their own team), so the oracle covers $2 \times 90$
+brings per pair: 360{,}000 battles for the 10 validation pairs, about 1 h 40 min on our hardware.
+
+On validation (20 decisions), the agent's brings win 0.596 on average while the best bring of each decision wins
+0.815: a mean regret of 0.219 (median 0.185, range 0.035--0.520). 14 of the 20 decisions have regret above 0.10.
+The maximum of 90 noisy estimates is biased upward: with a standard error near 0.035 per bring, the best observed
+bring is overestimated by roughly $2.5$ standard errors, about 0.08. Even after that correction, the agent
+leaves substantial win rate on the table. This is the strongest evidence that the bring matters, and that the
+learned policy is far from solving it. \COMPLETAR{regret on the 20 test pairs, once the test oracle is run.}
+
+% ============================================================================
+\section{System integration}
+\label{sec:system}
+% ============================================================================
+The rubric asks for a layer that makes the policy usable and observable. We chose a monitoring service with a
+rule-based supervisor. An LLM supervisor was rejected because it adds cost, non-reproducible outputs and another
+component to validate, and the project excluded LLMs as decision makers from Stage 1. A hierarchical planner does
+not fit a decision that is already two steps long with a fixed battle policy.
+
+\subsection{Architecture}
+The service (\texttt{python src/main.py servir}, Python standard library only) loads the agent, $\rho_{BC}$, the
+Tipos heuristic and $\hat v$ once and exposes three operations:
+\begin{itemize}
+\item \emph{Recommend}: from a team sheet and the rival's six species (completed with their most common training
+sets), return the bring, the top five with probabilities, what BC and Tipos would choose, and the supervisor's flags.
+\item \emph{Play}: play $N$ battles in the local Showdown server against the Usage rival and save the replays.
+\item \emph{Monitor}: a web panel, refreshed every 3 seconds, with the session win rate, the cumulative win rate
+and per-battle rewards, the flagged decisions (``critical states''), the brings played and links to the replays.
+\end{itemize}
+Every decision and every battle is written as one JSON line to a log, which is the evidence of operation.
+Fig.~\ref{fig:panel} shows the panel. \COMPLETAR{describe a recorded session: number of decisions and battles, log file.}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig6_panel.png}
+\caption{Monitoring panel after a short session: summary, cumulative win rate and rewards, flagged decisions,
+brings played and battles with replays.}
+\label{fig:panel}
+\end{figure}
+
+\subsection{Supervisor and its thresholds}
+The supervisor computes five warning signals per decision (Table~\ref{tab:flags}). Each threshold was fixed on the
+validation oracle before test, with one rule: \emph{only signals that tracked regret on validation may trigger an
+action}. We measured how each signal correlates with regret (Spearman rank correlation over the 20 validation
+decisions).
+
+\begin{table}[!t]
+\centering
+\caption{Supervisor signals, their correlation with regret on validation, and their role.}
+\label{tab:flags}
+\footnotesize
+\begin{tabular}{@{}p{2.6cm}cp{3.6cm}@{}}
+\toprule
+Signal & $\rho_{\text{rank}}$ & Role and threshold \\
+\midrule
+S4 type gap & $+0.52$ & \textbf{Active}: flag if the best type score exceeds the chosen bring's by more than 0.5 \\
+S2 unseen tokens & n/a & \textbf{Active} safety rule: any \texttt{<UNK>} species, item, ability or move \\
+S3 disagreement & n/a & \textbf{Active} safety rule: no lead in common with BC nor with Tipos \\
+S1 confidence margin & $+0.15$ & Logged only (expected negative) \\
+S5 $\hat v$ gap & $-0.18$ & Logged only ($\hat v$ is weak) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The type gap is the score of (\ref{eq:off})--(\ref{eq:def}) summed over the four brought Pok\'emon:
+$\mathrm{gap} = \max_b T(b) - T(b^{\text{agent}})$ with $T(b) = \sum_{x\in b}(\mathrm{off}(x) - \mathrm{def}(x))$.
+It is the only signal that tracked regret ($+0.52$); 0.5 is a round value near its validation median, chosen to
+avoid fitting 20 points. The confidence margin (probability of the first bring minus the second) did not work:
+the agent is almost never confident (margin below 0.03 in every case, entropy near 4.0 of a maximum 4.5), so the
+margin carries no information. S2 and S3 never fired on validation; they are kept as cheap rules for teams
+outside the training distribution.
+
+\paragraph{Action} With no active flag the decision is accepted; with one, the service alerts; with two or more, it
+replaces the bring with the Tipos bring. On validation, the Tipos bring wins 0.576 on average according to the
+oracle, below the agent's 0.596: replacing does not help on average. The supervisor therefore mostly alerts.
+
+\paragraph{Detection on validation} A decision is ``clearly suboptimal'' if its regret exceeds 0.10. The supervisor
+alerted on 7 of 20 decisions, 6 of which were clearly suboptimal: precision 0.86 and recall 0.43 (6 of 14
+caught). With 20 decisions these numbers are imprecise. \COMPLETAR{precision, recall and effect of the
+replacement on the 20 test pairs; detection of deliberately injected bad brings (worst oracle bring and random).}
+
+% ============================================================================
+\section{Validation outside training conditions}
+\label{sec:ood}
+% ============================================================================
+The agent was trained against one rival (stochastic Usage), one battle policy ($\pi_b$) and one rule for imputing
+stats. We evaluate it, without retraining, under the conditions of Table~\ref{tab:ood}, on the 20 test pairs with the
+same protocol (1{,}000 battles per pair, sides swapped). Test was already used once for the Stage 2 result; reusing
+it to measure degradation is valid because nothing is tuned on these results, and we declare it.
+
+\begin{table}[!t]
+\centering
+\caption{Out-of-distribution conditions.}
+\label{tab:ood}
+\footnotesize
+\begin{tabular}{@{}lp{3.0cm}p{3.5cm}@{}}
+\toprule
+Id & Change & Question \\
+\midrule
+C0 & None (Stage 2 test) & Reference \\
+C1 & $\pi_b$ = MaxBasePower & Did the agent learn good brings or exploit $\pi_b$? \\
+C2 & Rival brings Random & Overfitted to the Usage rival? \\
+C3 & Rival brings Tipos & Same, stronger rival \\
+C4 & Rival samples $\rho_{BC}$ & Same, most human-like rival \\
+C5 & Random stat spreads & Sensitivity to stat imputation \\
+C6 & Pairs split by rarity & Degradation on unseen states \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+``Longer episodes'' do not apply: the horizon is fixed at two decisions by the structure of Team Preview.
+
+The key measure is whether the agent's \emph{advantage} survives, i.e.\ the paired differences agent $-$ Tipos
+and agent $-$ BC in each condition, together with the degradation $\bar p_{\text{cond}} - \bar p_{C0}$.
+
+\COMPLETAR{Table of win rates per method and condition (mean $\pm$ SD over seeds, $t$ interval), degradation,
+and paired differences. Interpretation of C1: if the advantage over BC disappears under MaxBasePower, the agent
+was exploiting $\pi_b$ (Section~\ref{sec:ethics}).}
+
+% ============================================================================
+\section{Ethics, safety and limits}
+\label{sec:ethics}
+% ============================================================================
+In RL the characteristic risk is not biased data but a misspecified objective: an agent that maximises the stated
+reward while violating the designer's intent. Our reward (\ref{eq:reward}) can reward several unintended behaviours:
+
+\begin{itemize}
+\item \textbf{Exploiting the battle heuristic.} The reward measures wins against a fixed $\pi_b$ on both sides. A bring
+can win because $\pi_b$ plays it badly for the rival, not because it is good. The KL anchor to human brings is the
+safeguard built in; C1 tests it. \COMPLETAR{evidence from C1.}
+\item \textbf{Overfitting the rival.} One rival during all of training. C2--C4 test it. \COMPLETAR{evidence.}
+\item \textbf{Seeking the turn cap.} A draw at 50 turns gives 0, better than $-1$, so a bring that stalls a lost
+battle is rewarded. The incentive exists but was never exercised: no battle reached the cap.
+\item \textbf{Ignoring the series.} The MDP covers one game. In a best-of-three, revealing information in game one has
+a cost the reward does not see.
+\end{itemize}
+
+\paragraph{Consequences of deployment}
+The 59.5\% is measured against a heuristic battle player, not humans; presenting the agent's bring as ``the
+correct bring'' would extrapolate beyond the evidence. Widespread use of one recommender could homogenise the
+metagame. \COMPLETAR{check the official Play! Pok\'emon rules on outside assistance during matches and cite them.}
+The logs contain player names; the system never uses them as inputs.
+
+\paragraph{Safeguards} Always show alternatives and confidence (the panel does); the supervisor's alerts;
+warnings on unseen teams (S2); keeping the KL anchor; retraining per regulation (the data is Regulation M-A only);
+and presenting the tool for practice, not for sanctioned play.
+
+% ============================================================================
+\section{Discussion and limitations}
+% ============================================================================
+The research question is answered under a strong condition: both sides use the same fixed battle policy. Within
+that condition the agent clears the preregistered threshold, is stable across seeds, and beats random and
+usage-based brings. Two results temper it. The agent ties a three-line type heuristic, and short battles under
+$\pi_b$ suggest that lead matchups dominate in this setting, where a type chart already captures much of the
+signal. And the oracle shows a regret of about 0.22: the bring decision has far more room than the agent or any
+baseline currently exploits. A linear policy with additive scores cannot represent synergy or the specific
+counters that probably separate the best brings from good ones.
+
+On the method: the exploration sweep showed that the entropy bonus barely acts at $\beta_H=0.01$; the learned
+evaluator was too weak to plan with; and the supervisor's most intuitive signal, the policy's confidence, turned
+out to carry no information because the policy is never confident. Each of these is a negative result that the
+evidence supports.
+
+\COMPLETAR{discussion of the out-of-distribution results and the test-split supervisor results.}
+
+Further limitations: one rival during training; a linear policy; three seeds and 20 test pairs; deterministic
+baselines evaluated once; checkpoint selection on validation; an exploration sweep with one seed; supervisor
+thresholds set on 20 decisions; and an oracle whose maximum is biased upward.
+
+% ============================================================================
+\section{Conclusions}
+% ============================================================================
+\begin{itemize}
+\item Team Preview can be isolated and measured: as a two-step MDP with partial labels, the bring becomes a
+learnable, evaluable decision.
+\item Under a fixed heuristic battle policy, a REINFORCE agent initialised by behaviour cloning wins 59.5\% against a
+usage-based rival on unseen teams, clearing the preregistered 55\% threshold.
+\item It improves only marginally over imitation and does not outperform a simple type heuristic.
+\item The best bring of each matchup wins about 22 points more than the agent's (validation oracle): the decision
+matters, and it is far from solved.
+\item \COMPLETAR{conclusion on robustness (C1--C6) and on the supervisor.}
+\end{itemize}
+
+\section*{Reproducibility}
+Code, configuration and results are in the project repository. \texttt{python src/main.py all} runs the full
+pipeline, \texttt{test} the final evaluation, \texttt{oraculo} the 90-bring oracle, \texttt{supervisar} the
+supervisor offline, and \texttt{servir} the monitoring service. Repository:
+\url{https://github.com/Serzc/BringPredictorVGC}.
+
+\section*{Declaration of AI use}
+\COMPLETAR{where AI tools were used (code, data handling, figures, drafting of this document), for what purpose,
+and what the team verified by hand. Base it on docs/AI\_USAGE.md.}
+
+% Referencias: copiadas de (E1). El curso pide BibTeX: pasar a .bib + IEEEtran.bst y orden de primera cita.
+\begin{thebibliography}{16}
+
+\bibitem{vgchandbook}
+The Pok\'emon Company International, ``Play! Pok\'emon Video Game Championships
+tournament handbook,'' 2026. [Online].
+Available: \url{https://www.pokemon.com/static-assets/content-assets/cms2/pdf/play-pokemon/rules/play-pokemon-vgc-tournament-handbook-en.pdf}
+[Accessed: Sep. 3, 2026].
+
+\bibitem{reis2021}
+S.~Reis, L.~P. Reis, and N.~Lau, ``VGC AI competition - a new model of meta-game balance AI competition,''
+in \emph{2021 IEEE Conference on Games (CoG)}, 2021, pp.~1--8.
+
+\bibitem{angliss2026}
+C.~L. Angliss, J.~Cui, J.~Hu, A.~Rahman, and P.~Stone, ``VGC-Bench: towards mastering diverse team strategies in competitive Pok\'emon,''
+in \emph{Proc. 25th Int. Conf. Autonomous Agents and Multiagent Systems (AAMAS)}, Paphos, Cyprus, 2026.
+
+\bibitem{simoes2020}
+D.~Sim\~oes, S.~Reis, N.~Lau, and L.~P. Reis, ``Competitive deep reinforcement learning over a Pok\'emon battling simulator,''
+in \emph{2020 IEEE International Conference on Autonomous Robot Systems and Competitions (ICARSC)}, Ponta Delgada, Portugal, 2020, pp.~40--45.
+
+\bibitem{huang2019}
+D.~Huang and S.~Lee, ``A self-play policy optimization approach to battling Pok\'emon,''
+in \emph{2019 IEEE Conference on Games (CoG)}, London, U.K., 2019, pp.~1--4.
+
+\bibitem{grigsby2025}
+J.~Grigsby, Y.~Xie, J.~Sasek, S.~Zheng, and Y.~Zhu, ``Human-level competitive Pok\'emon via scalable offline reinforcement learning with transformers,''
+\emph{Reinforcement Learning Journal}, 2025.
+
+\bibitem{karten2026}
+S.~Karten \emph{et al.}, ``The Pok\'eAgent challenge: competitive and long-context learning at scale,''
+in \emph{Advances in Neural Information Processing Systems 38 (NeurIPS 2025) Competition Track}, 2025.
+
+\bibitem{rodriguez2024}
+G.~Rodriguez, E.~Villanueva, and J.~Bald\'eon, ``Enhancing Pok\'emon VGC player performance: intelligent agents through deep reinforcement learning and neuroevolution,''
+in \emph{HCI in Games}, ser. Lecture Notes in Computer Science, vol.~14730. Cham, Switzerland: Springer, 2024, pp.~275--294.
+
+\bibitem{reis2024}
+S.~Reis, R.~Novais, L.~P. Reis, and N.~Lau, ``An adversarial approach for automated Pok\'emon team building and metagame balance,''
+\emph{IEEE Transactions on Games}, vol.~16, no.~2, pp.~365--375, Jun.~2024.
+
+\bibitem{reis2025}
+S.~Reis, A.~L. Martins, R.~Novais, and F.~Alves, ``A new rules balance track for the Pok\'emon VGC AI competition 2.0,''
+in \emph{2025 IEEE Conference on Games (CoG)}, Lisbon, Portugal, 2025, pp.~1--8.
+
+\bibitem{oblander2025}
+S.~Oblander, ``Representation learning for behavioral analysis of complex competitive decisions,''
+Social Science Research Network, Rochester, NY, Working Paper, 2025. [Online]. Available: \url{https://papers.ssrn.com/abstract=4969862}
+
+\bibitem{crane2021}
+D.~Crane, Z.~Holmes, T.~T. Kosiara, M.~Nickels, and M.~Spradling,
+``Team counter-selection games,'' in \emph{Proc. IEEE Conf. Games (CoG)}, 2021, pp.~1--8.
+
+\end{thebibliography}
+
+\end{document}
